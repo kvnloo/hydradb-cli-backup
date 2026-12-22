@@ -5,20 +5,30 @@ import os
 import sys
 
 import httpx
+from rich.markup import escape
 
 from hydradb_cli import __version__, telemetry
 from hydradb_cli.config import (
     DEFAULT_TIMEOUT_SECONDS,
+    ENV_ACL,
     ENV_ALLOW_INSECURE_HTTP,
     ENV_TIMEOUT_SECONDS,
+    get_acl,
     get_api_key,
     get_base_url,
     get_collection,
     get_database,
     get_graph_collection,
 )
-from hydradb_cli.hydra import HydraDB, HydraDBClientError
+from hydradb_cli.hydra import HydraDB, HydraDBClientError, billing_message
 from hydradb_cli.output import print_error, warn_deprecated
+
+# Help for --acl on every command that reads, so the text cannot drift between them.
+ACL_READ_HELP = (
+    "Principals to answer as, repeatable (--acl alice@corp.com --acl 'group:google:eng@corp.com'). "
+    "Restricts results to documents whose access list admits one of them. Defaults to HYDRADB_ACL. "
+    "Omit both to search everything the API key can reach. A blank value is an error."
+)
 
 
 def base_url_label(cfg: dict) -> str:
@@ -74,6 +84,35 @@ def require_tenant_id(tenant_id: str | None = None) -> str:
 def resolve_sub_tenant_id(sub_tenant_id: str | None = None) -> str | None:
     """Get the collection (sub-tenant) scope from argument or config (may be None)."""
     return sub_tenant_id or get_collection()
+
+
+def resolve_acl(acl: list[str] | None = None) -> list[str] | None:
+    """Principals a read answers as: ``--acl``, else ``HYDRADB_ACL``, else ``None`` (no filter).
+
+    A blank principal exits with an error. The API reads a list of blank
+    principals as no filter, so an unset shell variable (``--acl "$USER_EMAIL"``)
+    would return restricted items.
+    """
+    if acl is not None:
+        # The API splits a principal on commas on some reads, so "," is blank there too.
+        if not acl or not all(p.replace(",", "").strip() for p in acl):
+            print_error("--acl cannot be blank. Check that the shell variable you pass to it is set.")
+        return acl
+    principals = get_acl()
+    if principals == []:
+        print_error(
+            f"{ENV_ACL} is set but blank. Set it to at least one principal, or unset it to read with no filter."
+        )
+    return principals
+
+
+def format_acl(cfg: dict) -> str:
+    """The ACL default from ``get_full_config`` as Rich markup, for the config displays."""
+    if cfg["acl"] is None:
+        return "[dim](not set)[/dim]"
+    if not cfg["acl"]:
+        return f"[red]blank[/red] [dim]({ENV_ACL} is set but blank: reads without --acl will fail)[/dim]"
+    return f"{escape(', '.join(cfg['acl']))} [dim]({cfg['acl_source']})[/dim]"
 
 
 def resolve_scope_flags(
@@ -184,6 +223,10 @@ def handle_api_error(e: HydraDBClientError, hint: str | None = None) -> None:
     """Print an API error with its HTTP status and the server's message, then exit."""
     if e.status_code == 0:
         print_error(f"Connection error: {e.detail}", error_class="network_error")
+    billing = billing_message(e)
+    if billing:
+        # A billing refusal (PLAN_LIMITED / DAILY_*): one plain line, no retry hint.
+        print_error(billing, request_id=getattr(e, "request_id", None), error_class="api_error", http_status=402)
     label = _STATUS_LABELS.get(e.status_code, "API error")
     msg = _extract_error_message(e.detail)
     hint = hint or _STATUS_HINTS.get(e.status_code)

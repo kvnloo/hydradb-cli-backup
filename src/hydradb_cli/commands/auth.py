@@ -26,7 +26,7 @@ from hydradb_cli.output import (
     spinner,
     warn_deprecated,
 )
-from hydradb_cli.utils.common import base_url_label, build_wrapper, mask_api_key, resolve_scope_flags
+from hydradb_cli.utils.common import base_url_label, build_wrapper, format_acl, mask_api_key, resolve_scope_flags
 
 
 def login(
@@ -198,6 +198,8 @@ def whoami() -> None:
     sub_tenant = cfg.get("sub_tenant_id")
     if sub_tenant:
         pairs.append(("Collection", sub_tenant))
+
+    pairs.append(("ACL", format_acl(cfg)))
 
     pairs.append(("Base URL", base_url_label(cfg)))
     pairs.append(("Config File", cfg["config_file"]))

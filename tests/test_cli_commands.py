@@ -27,6 +27,7 @@ _HYDRA_ENV_VARS = (
     "HYDRADB_API_KEY",
     "HYDRADB_DATABASE",
     "HYDRADB_COLLECTION",
+    "HYDRADB_ACL",
     "HYDRADB_BASE_URL",
     "HYDRADB_ALLOW_INSECURE_HTTP",
     "HYDRADB_OUTPUT",
@@ -152,6 +153,20 @@ class TestQuery:
         assert "Pricing" in result.output
         assert w.context.query.call_args.kwargs["kind"] == "knowledge"
 
+    def test_query_prints_bracketed_title_and_preview_literally(self):
+        """A chunk title or preview that looks like Rich markup stays visible."""
+        _auth()
+        title = "notes[draft]"
+        body = "see [red]not markup[/red]"
+        w = _wrapper(
+            **{"context.query": {"chunks": [{"chunk_content": body, "source_title": title, "relevancy_score": 0.5}]}}
+        )
+        with _patch_wrapper(w):
+            result = runner.invoke(app, ["query", "q", "--kind", "knowledge"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert title in result.output
+        assert body in result.output
+
     def test_query_json_shape(self):
         _auth()
         w = _wrapper(**{"context.query": {"chunks": []}})
@@ -224,6 +239,41 @@ class TestIngest:
         assert "src_1" in result.output
         assert "unknown" not in result.output
         assert w.context.ingest.call_args.kwargs["kind"] == "memory"
+
+    def test_ingest_memory_prints_bracketed_preview_and_id_literally(self):
+        _auth()
+        text = "see [red]not markup[/red]"
+        w = _wrapper(
+            **{
+                "context.ingest": {
+                    "success_count": 1,
+                    "failed_count": 0,
+                    "results": [{"id": "notes[draft]", "status": "ok"}],
+                }
+            }
+        )
+        with _patch_wrapper(w):
+            result = runner.invoke(app, ["ingest", "--text", text], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert text in result.output
+        assert "notes[draft]" in result.output
+        assert "notes\\[draft]" not in result.output
+
+    def test_ingest_memory_json_keeps_bracketed_id(self):
+        _auth()
+        w = _wrapper(
+            **{
+                "context.ingest": {
+                    "success_count": 1,
+                    "failed_count": 0,
+                    "results": [{"id": "notes[draft]", "status": "ok"}],
+                }
+            }
+        )
+        with _patch_wrapper(w):
+            result = runner.invoke(app, ["--output", "json", "ingest", "--text", "see [red]x[/red]"])
+        assert result.exit_code == 0
+        assert json.loads(result.stdout)["results"][0]["id"] == "notes[draft]"
 
     def test_ingest_memory_json(self):
         _auth()
@@ -1354,6 +1404,27 @@ class TestListInspectDeleteRelationsVerify:
         assert result.exit_code == 0
         assert any(f"/// Relations: {source_id}" in line for line in _lines(result))
 
+    def test_relations_title_prints_bracketed_source_id_literally(self):
+        _auth()
+        source_id = "notes[draft]"
+        w = _wrapper(
+            **{
+                "context.relations": {
+                    "relations": [
+                        {
+                            "source": {"name": "a"},
+                            "target": {"name": "b"},
+                            "relations": [{"canonical_predicate": "x"}],
+                        }
+                    ]
+                }
+            }
+        )
+        with _patch_wrapper(w):
+            result = runner.invoke(app, ["relations", source_id], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert any(f"/// Relations: {source_id}" in line for line in _lines(result))
+
     def test_subgraph(self):
         _auth()
         w = _wrapper(
@@ -1744,6 +1815,15 @@ class TestDatabase:
         with _patch_wrapper(w):
             result = runner.invoke(app, ["database", "collections", db], env=_WIDE)
         assert result.exit_code == 0
+        assert any(f"/// Collections: {db}" in line for line in _lines(result))
+
+    def test_collections_title_prints_bracketed_database_literally(self):
+        _auth()
+        db = "notes[draft]"
+        w = _wrapper(**{"databases.collections": {"collections": ["c1"]}})
+        with _patch_wrapper(w):
+            result = runner.invoke(app, ["database", "collections", db], env=_WIDE)
+        assert result.exit_code == 0, result.output
         assert any(f"/// Collections: {db}" in line for line in _lines(result))
 
     def test_readiness(self):
@@ -3060,6 +3140,92 @@ class TestReadsDefaultToBothKinds:
 
 
 # ── OSS-155: delete finds the kind; errors carry the request id ──────────────
+
+
+class TestReadAcl:
+    """Who a read answers as. A blank principal must never reach the API, which reads it as no filter."""
+
+    # command line -> the wrapper method that it calls
+    READS = {
+        "query": (["query", "q"], "context.query"),
+        "list": (["list"], "context.list"),
+        "inspect": (["inspect", "s1"], "context.inspect"),
+        "relations": (["relations", "s1", "--kind", "knowledge"], "context.relations"),
+        "subgraph": (["subgraph", "s1"], "context.subgraph"),
+        "recall full": (["recall", "full", "q"], "context.query"),
+        "recall preferences": (["recall", "preferences", "q"], "context.query"),
+        "recall keyword": (["recall", "keyword", "q"], "context.query"),
+        "memories list": (["memories", "list"], "context.list"),
+        "fetch content": (["fetch", "content", "s1"], "context.inspect"),
+        "fetch sources": (["fetch", "sources"], "context.list"),
+        "fetch relations": (["fetch", "relations", "s1", "--is-knowledge"], "context.relations"),
+    }
+
+    @staticmethod
+    def _run(argv, method):
+        """Run a read; returns the result and the wrapper method it should call."""
+        _auth()
+        w = _wrapper(**{method: {}})
+        with _patch_wrapper(w):
+            result = runner.invoke(app, argv, env=_WIDE)
+        return result, getattr(w.context, method.split(".")[1])
+
+    @pytest.mark.parametrize("env", [None, "alice@corp.com"])
+    @pytest.mark.parametrize("values", [[""], ["  "], [","], [" , "], ["bob@corp.com", ""], ["", "bob@corp.com"]])
+    @pytest.mark.parametrize("read", READS)
+    def test_blank_flag_is_refused(self, monkeypatch, read, values, env):
+        if env:
+            monkeypatch.setenv("HYDRADB_ACL", env)
+        argv, method = self.READS[read]
+        result, call = self._run([*argv, *(arg for v in values for arg in ("--acl", v))], method)
+        assert result.exit_code == 1
+        assert "--acl cannot be blank" in _flat(result.output)
+        call.assert_not_called()
+
+    @pytest.mark.parametrize("raw", ["", "  ", " , "])
+    @pytest.mark.parametrize("read", READS)
+    def test_blank_env_is_refused(self, monkeypatch, read, raw):
+        monkeypatch.setenv("HYDRADB_ACL", raw)
+        result, call = self._run(*self.READS[read])
+        assert result.exit_code == 1
+        assert "HYDRADB_ACL is set but blank" in _flat(result.output)
+        call.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("env", "flags", "sent"),
+        [
+            (None, [], None),
+            ("alice@corp.com, eng@corp.com", [], ["alice@corp.com", "eng@corp.com"]),
+            ("alice@corp.com", ["--acl", "bob@corp.com"], ["bob@corp.com"]),
+            ("", ["--acl", "bob@corp.com"], ["bob@corp.com"]),
+        ],
+        ids=["unset_is_no_filter", "env_is_the_default", "flag_wins", "flag_wins_over_blank_env"],
+    )
+    @pytest.mark.parametrize("read", READS)
+    def test_principals_sent(self, monkeypatch, read, env, flags, sent):
+        if env is not None:
+            monkeypatch.setenv("HYDRADB_ACL", env)
+        argv, method = self.READS[read]
+        result, call = self._run([*argv, *flags], method)
+        assert result.exit_code == 0, result.output
+        assert call.call_args.kwargs["acl"] == sent
+
+    @pytest.mark.parametrize("read", READS)
+    def test_help_names_the_variable(self, read):
+        assert "HYDRADB_ACL" in _help_text(*read.split())
+
+    @pytest.mark.parametrize(
+        ("raw", "shown"),
+        [(None, "(not set)"), ("alice@corp.com", "alice@corp.com (env)"), ("", "HYDRADB_ACL is set but blank")],
+    )
+    @pytest.mark.parametrize("command", [["doctor"], ["whoami"], ["config", "show"]])
+    def test_config_displays_show_the_default(self, monkeypatch, command, raw, shown):
+        if raw is not None:
+            monkeypatch.setenv("HYDRADB_ACL", raw)
+        result, _ = self._run(command, "databases.readiness")
+        assert result.exit_code == 0, result.output
+        row = next(line for line in _lines(result) if line.strip("│ ").lower().startswith("acl"))
+        assert shown in row
 
 
 def _listing(knowledge=(), memory=()):
